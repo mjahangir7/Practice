@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Interactive Fireworks</title>
+<style>
+  * { margin: 0; padding: 0; }
+  body { background: #000; overflow: hidden; cursor: crosshair; }
+  canvas { display: block; }
+  #info {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    color: rgba(255,255,255,0.5); font-family: sans-serif; font-size: 14px;
+    pointer-events: none; text-align: center;
+  }
+  #intensity {
+    position: fixed; top: 20px; right: 20px;
+    color: rgba(255,255,255,0.6); font-family: sans-serif; font-size: 16px;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="info">Click to launch &middot; Hold for rapid fire &middot; 1-9/0 intensity &middot; Drag to orbit camera &middot; Scroll to zoom</div>
+<div id="intensity">Intensity: 3</div>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.163.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.163.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// --- Setup ---
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x000005, 0.003);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 2000);
+camera.position.set(0, 30, 120);
+camera.lookAt(0, 40, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+controls.target.set(0, 40, 0);
+controls.maxDistance = 300;
+controls.minDistance = 20;
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// --- Stars ---
+const starGeo = new THREE.BufferGeometry();
+const starVerts = [];
+for (let i = 0; i < 2000; i++) {
+  starVerts.push(
+    (Math.random() - 0.5) * 800,
+    Math.random() * 400 + 50,
+    (Math.random() - 0.5) * 800
+  );
+}
+starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starVerts, 3));
+const starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 0.5, transparent: true, opacity: 0.6 });
+scene.add(new THREE.Points(starGeo, starMat));
+
+// --- Ground plane (subtle grid) ---
+const groundGeo = new THREE.PlaneGeometry(400, 400, 40, 40);
+const groundMat = new THREE.MeshBasicMaterial({ color: 0x111122, wireframe: true, transparent: true, opacity: 0.15 });
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+scene.add(ground);
+
+// --- City skyline silhouette ---
+for (let i = 0; i < 60; i++) {
+  const w = 2 + Math.random() * 6;
+  const h = 3 + Math.random() * 20;
+  const d = 2 + Math.random() * 6;
+  const geo = new THREE.BoxGeometry(w, h, d);
+  const mat = new THREE.MeshBasicMaterial({ color: 0x080818 });
+  const building = new THREE.Mesh(geo, mat);
+  const angle = Math.random() * Math.PI * 2;
+  const radius = 80 + Math.random() * 60;
+  building.position.set(Math.cos(angle) * radius, h / 2, Math.sin(angle) * radius);
+  scene.add(building);
+
+  // occasional lit window
+  if (Math.random() > 0.5) {
+    const winMat = new THREE.MeshBasicMaterial({ color: 0xffdd88, transparent: true, opacity: 0.3 });
+    const winGeo = new THREE.PlaneGeometry(0.5, 0.7);
+    for (let j = 0; j < 3; j++) {
+      const win = new THREE.Mesh(winGeo, winMat);
+      win.position.set(
+        building.position.x + (Math.random() - 0.5) * w * 0.6,
+        2 + Math.random() * (h - 4),
+        building.position.z + d / 2 + 0.01
+      );
+      scene.add(win);
+    }
+  }
+}
+
+// --- Particle system using instanced points ---
+let burstSize = 3;
+const intensityEl = document.getElementById('intensity');
+
+const GRAVITY = new THREE.Vector3(0, -0.015, 0);
+const particles = [];
+const rockets = [];
+
+// Shared sprite texture
+const spriteCanvas = document.createElement('canvas');
+spriteCanvas.width = 64;
+spriteCanvas.height = 64;
+const sctx = spriteCanvas.getContext('2d');
+const gradient = sctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+gradient.addColorStop(0, 'rgba(255,255,255,1)');
+gradient.addColorStop(0.2, 'rgba(255,255,255,0.8)');
+gradient.addColorStop(0.5, 'rgba(255,255,255,0.3)');
+gradient.addColorStop(1, 'rgba(255,255,255,0)');
+sctx.fillStyle = gradient;
+sctx.fillRect(0, 0, 64, 64);
+const spriteTexture = new THREE.CanvasTexture(spriteCanvas);
+
+class Particle3D {
+  constructor(pos, vel, color, size, life) {
+    this.pos = pos.clone();
+    this.vel = vel.clone();
+    this.color = color.clone();
+    this.size = size;
+    this.life = life;
+    this.maxLife = life;
+    this.decay = 0.975 + Math.random() * 0.015;
+
+    const mat = new THREE.SpriteMaterial({
+      map: spriteTexture,
+      color: this.color,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.sprite = new THREE.Sprite(mat);
+    this.sprite.scale.set(size, size, 1);
+    this.sprite.position.copy(this.pos);
+    scene.add(this.sprite);
+  }
+  update() {
+    this.vel.add(GRAVITY);
+    this.vel.multiplyScalar(this.decay);
+    this.pos.add(this.vel);
+    this.life--;
+    const alpha = Math.max(0, this.life / this.maxLife);
+    this.sprite.position.copy(this.pos);
+    this.sprite.material.opacity = alpha;
+    this.sprite.scale.set(this.size * (0.3 + alpha * 0.7), this.size * (0.3 + alpha * 0.7), 1);
+    return this.life > 0;
+  }
+  dispose() {
+    scene.remove(this.sprite);
+    this.sprite.material.dispose();
+  }
+}
+
+class Rocket3D {
+  constructor(target) {
+    this.target = target.clone();
+    const startX = target.x + (Math.random() - 0.5) * 20;
+    const startZ = target.z + (Math.random() - 0.5) * 20;
+    this.pos = new THREE.Vector3(startX, 0, startZ);
+
+    const dir = new THREE.Vector3().subVectors(this.target, this.pos);
+    const dist = dir.length();
+    dir.normalize();
+    const speed = Math.min(dist * 0.04, 2.5);
+    this.vel = dir.multiplyScalar(speed);
+    this.hue = Math.random();
+    this.alive = true;
+
+    const color = new THREE.Color().setHSL(this.hue, 0.5, 0.8);
+    const mat = new THREE.SpriteMaterial({
+      map: spriteTexture,
+      color: color,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.sprite = new THREE.Sprite(mat);
+    this.sprite.scale.set(1.5, 1.5, 1);
+    this.sprite.position.copy(this.pos);
+    scene.add(this.sprite);
+
+    this.trailTimer = 0;
+  }
+  update() {
+    this.vel.add(new THREE.Vector3(0, GRAVITY.y * 0.2, 0));
+    this.pos.add(this.vel);
+    this.sprite.position.copy(this.pos);
+
+    // trail particles
+    this.trailTimer++;
+    if (this.trailTimer % 2 === 0) {
+      const tp = new Particle3D(
+        this.pos,
+        new THREE.Vector3((Math.random() - 0.5) * 0.1, -0.1, (Math.random() - 0.5) * 0.1),
+        new THREE.Color().setHSL(this.hue, 0.3, 0.7),
+        0.4, 15
+      );
+      particles.push(tp);
+    }
+
+    const dist = this.pos.distanceTo(this.target);
+    if (dist < 3 || this.vel.y < -0.5) {
+      this.explode();
+      this.alive = false;
+      scene.remove(this.sprite);
+      this.sprite.material.dispose();
+    }
+    return this.alive;
+  }
+  explode() {
+    const count = 40 + burstSize * 30;
+    const pattern = Math.floor(Math.random() * 5);
+    const hue = this.hue;
+    const hue2 = hue + 0.1 + Math.random() * 0.2;
+
+    // Point light flash
+    const light = new THREE.PointLight(
+      new THREE.Color().setHSL(hue, 0.8, 0.6),
+      3 + burstSize * 0.5,
+      80 + burstSize * 10
+    );
+    light.position.copy(this.pos);
+    scene.add(light);
+    let lightLife = 30;
+    const fadeLight = () => {
+      lightLife--;
+      light.intensity *= 0.9;
+      if (lightLife > 0) requestAnimationFrame(fadeLight);
+      else scene.remove(light);
+    };
+    fadeLight();
+
+    for (let i = 0; i < count; i++) {
+      let dir, speed, color, size, life;
+
+      switch (pattern) {
+        case 0: { // sphere
+          dir = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+          speed = 0.4 + Math.random() * 0.8;
+          color = new THREE.Color().setHSL(hue + Math.random() * 0.08, 0.8, 0.55 + Math.random() * 0.2);
+          size = 0.8 + Math.random() * 0.8;
+          life = 50 + Math.random() * 40;
+          break;
+        }
+        case 1: { // double shell
+          dir = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+          speed = i % 2 === 0 ? 0.4 + Math.random() * 0.3 : 0.8 + Math.random() * 0.4;
+          color = i % 2 === 0
+            ? new THREE.Color().setHSL(hue, 0.9, 0.6)
+            : new THREE.Color().setHSL(hue2, 0.9, 0.6);
+          size = 0.7 + Math.random() * 0.5;
+          life = 60 + Math.random() * 30;
+          break;
+        }
+        case 2: { // chrysanthemum
+          dir = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+          speed = 0.2 + Math.random() * 1.0;
+          color = new THREE.Color().setHSL(hue + speed * 0.05, 0.8, 0.5 + speed * 0.15);
+          size = 0.6 + Math.random() * 0.6;
+          life = 70 + Math.random() * 50;
+          break;
+        }
+        case 3: { // willow (heavy gravity, long life)
+          dir = new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.5, Math.random() - 0.5).normalize();
+          speed = 0.3 + Math.random() * 0.6;
+          color = new THREE.Color().setHSL(0.1 + Math.random() * 0.05, 0.9, 0.6 + Math.random() * 0.2);
+          size = 0.5 + Math.random() * 0.4;
+          life = 100 + Math.random() * 60;
+          break;
+        }
+        case 4: { // ring (horizontal)
+          const angle = (Math.PI * 2 * i) / count;
+          dir = new THREE.Vector3(Math.cos(angle), (Math.random() - 0.5) * 0.3, Math.sin(angle));
+          dir.normalize();
+          speed = 0.5 + Math.random() * 0.4;
+          color = new THREE.Color().setHSL(hue + (i / count) * 0.15, 0.85, 0.55 + Math.random() * 0.2);
+          size = 0.8 + Math.random() * 0.6;
+          life = 55 + Math.random() * 35;
+          break;
+        }
+      }
+
+      const vel = dir.multiplyScalar(speed);
+      const p = new Particle3D(this.pos, vel, color, size, life);
+      particles.push(p);
+    }
+
+    // crackle sparks
+    if (Math.random() > 0.4) {
+      for (let i = 0; i < 15; i++) {
+        const dir = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+        const p = new Particle3D(
+          this.pos,
+          dir.multiplyScalar(0.5 + Math.random() * 1.2),
+          new THREE.Color(1, 1, 1),
+          0.3, 15 + Math.random() * 15
+        );
+        particles.push(p);
+      }
+    }
+  }
+}
+
+// --- Raycaster for click-to-launch ---
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+const launchPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+
+function getClickTarget(clientX, clientY) {
+  mouse.x = (clientX / innerWidth) * 2 - 1;
+  mouse.y = -(clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+
+  // Intersect with a vertical plane facing camera at z=0
+  const planeNormal = camera.getWorldDirection(new THREE.Vector3()).clone();
+  planeNormal.y = 0;
+  planeNormal.normalize();
+  const targetPlane = new THREE.Plane(planeNormal, 0);
+
+  const intersection = new THREE.Vector3();
+  raycaster.ray.intersectPlane(targetPlane, intersection);
+
+  if (intersection) {
+    intersection.y = Math.max(20, Math.min(intersection.y, 100));
+    return intersection;
+  }
+  // fallback
+  return new THREE.Vector3((Math.random() - 0.5) * 60, 40 + Math.random() * 30, (Math.random() - 0.5) * 60);
+}
+
+function launchAt(clientX, clientY) {
+  const target = getClickTarget(clientX, clientY);
+  // Add some 3D depth randomness
+  target.z += (Math.random() - 0.5) * 30;
+  rockets.push(new Rocket3D(target));
+}
+
+function autoLaunch() {
+  const target = new THREE.Vector3(
+    (Math.random() - 0.5) * 80,
+    30 + Math.random() * 40,
+    (Math.random() - 0.5) * 80
+  );
+  rockets.push(new Rocket3D(target));
+}
+
+// --- Input ---
+let mouseDown = false;
+let mouseX = 0, mouseY = 0;
+let holdTimer = 0;
+
+renderer.domElement.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  mouseDown = true;
+  mouseX = e.clientX;
+  mouseY = e.clientY;
+  launchAt(e.clientX, e.clientY);
+});
+renderer.domElement.addEventListener('mousemove', (e) => {
+  mouseX = e.clientX;
+  mouseY = e.clientY;
+});
+renderer.domElement.addEventListener('mouseup', () => { mouseDown = false; holdTimer = 0; });
+
+renderer.domElement.addEventListener('touchstart', (e) => {
+  if (e.touches.length > 1) return; // let pinch/zoom through
+  mouseDown = true;
+  mouseX = e.touches[0].clientX;
+  mouseY = e.touches[0].clientY;
+  launchAt(mouseX, mouseY);
+}, { passive: true });
+renderer.domElement.addEventListener('touchmove', (e) => {
+  if (e.touches.length === 1) {
+    mouseX = e.touches[0].clientX;
+    mouseY = e.touches[0].clientY;
+  }
+}, { passive: true });
+renderer.domElement.addEventListener('touchend', () => { mouseDown = false; holdTimer = 0; });
+
+addEventListener('keydown', (e) => {
+  if (e.key === '0') {
+    burstSize = 10;
+  } else {
+    const n = parseInt(e.key);
+    if (n >= 1 && n <= 9) burstSize = n;
+  }
+  intensityEl.textContent = `Intensity: ${burstSize}`;
+});
+
+// --- Animation loop ---
+let autoTimer = 0;
+
+function animate() {
+  requestAnimationFrame(animate);
+
+  controls.update();
+
+  // Hold rapid fire
+  if (mouseDown) {
+    holdTimer++;
+    if (holdTimer % 10 === 0) {
+      launchAt(
+        mouseX + (Math.random() - 0.5) * 40,
+        mouseY + (Math.random() - 0.5) * 40
+      );
+    }
+  }
+
+  // Auto launch
+  autoTimer++;
+  if (autoTimer % 90 === 0 && Math.random() < 0.7) {
+    autoLaunch();
+  }
+
+  // Update rockets
+  for (let i = rockets.length - 1; i >= 0; i--) {
+    if (!rockets[i].update()) rockets.splice(i, 1);
+  }
+
+  // Update particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    if (!particles[i].update()) {
+      particles[i].dispose();
+      particles.splice(i, 1);
+    }
+  }
+
+  renderer.render(scene, camera);
+}
+
+animate();
+</script>
+</body>
+</html>
